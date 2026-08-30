@@ -2,13 +2,13 @@
 
 A system-wide speech-to-text tool for Linux. It records from a configurable microphone, transcribes the audio, copies the result to the clipboard, and pastes it into the active application.
 
-Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI Whisper and Google Gemini Transcribe can be selected globally or per language.
+Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI Whisper and Google Gemini Transcribe are selected explicitly and independently of language.
 
 ## Features
 
 - **Local-first transcription** with Qwen3-ASR-1.7B or OpenAI Whisper
 - **Optional Gemini Transcribe provider** with configurable fallback providers
-- **Per-language provider selection**, for example Qwen for German and Whisper or Gemini for another language
+- **Independent language and provider selection**
 - **Push-to-talk**, RMS-VAD, or CPU-only neural VAD with automatic stop on silence
 - GPU-accelerated local transcription with Qwen or Whisper (tested with AMD ROCm)
 - Language selection: automatic detection, English, German, and Japanese
@@ -46,6 +46,7 @@ smooth_window_size = 5
 min_speech_frames = 8
 # Defaults to vad_silence_duration * 100 (100 FireRed frames per second)
 min_silence_frames = 150
+max_speech_frames = 12000
 ```
 
 ## Display-server support
@@ -140,13 +141,8 @@ Create `~/.config/whisper-stt/config.ini` and adapt the device paths and thresho
 [Model]
 size = large-v3-turbo
 language = auto
+provider = qwen
 model_path = /home/YOUR_USER/.cache/whisper
-
-[Providers]
-default = qwen
-# Optional language-specific overrides:
-# de = whisper
-# ja = gemini
 
 [Whisper]
 input_sample_rate = 16000
@@ -186,21 +182,21 @@ speech_threshold = 0.5
 smooth_window_size = 5
 min_speech_frames = 8
 min_silence_frames = 150
+max_speech_frames = 12000
 
 [System]
 rocm_experimental = false
 status_file = /tmp/whisper-recording
 ```
 
-`language` accepts `auto`, `en`, `de`, or `ja`. Provider entries use the same names. Any language without an explicit override inherits `default`.
+`language` accepts `auto`, `en`, `de`, or `ja`. `provider` accepts `qwen`, `whisper`, or `gemini`; the two settings are independent.
 
-For example, this uses Qwen globally, Whisper for German, and Gemini for Japanese:
+For example, Japanese with Gemini is configured directly:
 
 ```ini
-[Providers]
-default = qwen
-de = whisper
-ja = gemini
+[Model]
+language = ja
+provider = gemini
 ```
 
 Each provider receives the original recording. Its `input_sample_rate` setting controls provider-specific resampling. `fallback_provider` is configured independently in each provider section; leave it empty to disable fallback.

@@ -21,6 +21,7 @@ config.read(config_path)
 
 MODEL_SIZE = config.get('Model', 'size', fallback='large')
 LANGUAGE = config.get('Model', 'language', fallback='auto'); LANGUAGE = None if LANGUAGE == 'auto' else LANGUAGE
+CONFIGURED_PROVIDER = config.get('Model', 'provider', fallback='qwen').strip().lower()
 MODEL_PATH = config.get('Model', 'model_path', fallback=os.path.expanduser('~/ai/models/whisper'))
 SAMPLE_RATE = config.getint('Audio', 'sample_rate', fallback=16000)
 CHANNELS = config.getint('Audio', 'channels', fallback=1)
@@ -47,7 +48,11 @@ NEURAL_VAD_MIN_SILENCE_FRAMES = config.getint(
     'min_silence_frames',
     fallback=math.ceil(VAD_SILENCE_DURATION * 100),
 )
-DEFAULT_PROVIDER = config.get('Providers', 'default', fallback='whisper').lower()
+NEURAL_VAD_MAX_SPEECH_FRAMES = config.getint(
+    'NeuralVAD',
+    'max_speech_frames',
+    fallback=12000,
+)
 GEMINI_MODEL = config.get('Gemini', 'model', fallback='gemini-3.5-transcribe')
 GEMINI_MODE = config.get('Gemini', 'transcription_mode', fallback='verbatim').lower()
 QWEN_MODEL = config.get('Qwen', 'model', fallback='Qwen/Qwen3-ASR-1.7B')
@@ -64,8 +69,6 @@ QWEN_LANGUAGE_NAMES = {'de': 'German', 'en': 'English', 'ja': 'Japanese'}
 if ROCM_EXPERIMENTAL:
     os.environ['TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL'] = '1'
 
-configured_language = LANGUAGE or 'auto'
-configured_provider = config.get('Providers', configured_language, fallback=DEFAULT_PROVIDER).lower()
 
 class TranscriptionProvider:
     fallback_provider = None
@@ -248,6 +251,7 @@ class NeuralVAD:
             smooth_window_size=NEURAL_VAD_SMOOTH_WINDOW_SIZE,
             speech_threshold=NEURAL_VAD_THRESHOLD,
             min_speech_frame=NEURAL_VAD_MIN_SPEECH_FRAMES,
+            max_speech_frame=NEURAL_VAD_MAX_SPEECH_FRAMES,
             min_silence_frame=NEURAL_VAD_MIN_SILENCE_FRAMES,
         )
         print(f'Loading FireRedVAD on CPU from {NEURAL_VAD_MODEL_PATH}...')
@@ -298,19 +302,13 @@ for provider_name, provider in PROVIDERS.items():
     provider.fallback_provider = fallback_name
 
 
-def provider_for(language_param):
-    language_key = language_param or 'auto'
-    provider = config.get('Providers', language_key, fallback=DEFAULT_PROVIDER).lower()
-    if provider not in PROVIDERS:
-        raise ValueError(f'Unsupported transcription provider: {provider}')
-    return provider
+if CONFIGURED_PROVIDER not in PROVIDERS:
+    raise ValueError(f'Unsupported transcription provider: {CONFIGURED_PROVIDER}')
+PROVIDERS[CONFIGURED_PROVIDER].prepare()
 
-
-configured_provider = provider_for(LANGUAGE)
-PROVIDERS[configured_provider].prepare()
 if NEURAL_VAD_MODE:
     neural_vad = NeuralVAD()
-print(f'Ready! Language: {LANGUAGE}, Provider: {configured_provider}, Mode: {MODE}')
+print(f'Ready! Language: {LANGUAGE}, Provider: {CONFIGURED_PROVIDER}, Mode: {MODE}')
 
 device = InputDevice(MOUSE_DEVICE)
 if GRAB_DEVICE:
@@ -413,7 +411,7 @@ def vad_monitor():
                 return
 
 def transcribe_audio(audio_array, language_param):
-    provider_name = provider_for(language_param)
+    provider_name = CONFIGURED_PROVIDER
     provider = PROVIDERS[provider_name]
     started = time.monotonic()
     try:
