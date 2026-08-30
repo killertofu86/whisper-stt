@@ -9,7 +9,7 @@ Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI
 - **Local-first transcription** with Qwen3-ASR-1.7B or OpenAI Whisper
 - **Optional Gemini Transcribe provider** with configurable fallback providers
 - **Per-language provider selection**, for example Qwen for German and Whisper or Gemini for another language
-- **Push-to-talk** or **VAD mode** (voice activity detection with automatic stop on silence)
+- **Push-to-talk**, RMS-VAD, or CPU-only neural VAD with automatic stop on silence
 - GPU-accelerated local transcription with Qwen or Whisper (tested with AMD ROCm)
 - Language selection: automatic detection, English, German, and Japanese
 - Clipboard workflow with automatic paste
@@ -23,15 +23,29 @@ Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI
 
 Hold the configured button, speak, then release it to start transcription.
 
-### VAD mode
+### RMS-VAD mode
 
 Press the button once and speak. Recording stops automatically after the configured silence duration. Pressing the button a second time stops and transcribes immediately.
 
+### Neural-VAD mode
+
+`neural_vad` uses FireRedVAD's streaming model on the CPU. The microphone is still recorded at the native rate; a separate copy is resampled to 16 kHz, converted from normalized float audio to 16-bit PCM, and evaluated with overlapping 25-ms windows at 10-ms steps. FireRedVAD confirms both speech start and speech end, so background loudness is less likely to keep a recording open than with RMS-VAD. The CPU placement leaves the GPU available for Qwen or Whisper.
+
 ```ini
 [Input]
-mode = vad
+mode = neural_vad
 vad_silence_duration = 1.5
 vad_initial_silence_duration = 5.0
+max_recording_duration = 60.0
+
+[NeuralVAD]
+model_path = ~/ai/models/fireredvad/Stream-VAD
+input_sample_rate = 16000
+speech_threshold = 0.5
+smooth_window_size = 5
+min_speech_frames = 8
+# Defaults to vad_silence_duration * 100 (100 FireRed frames per second)
+min_silence_frames = 150
 ```
 
 ## Display-server support
@@ -74,6 +88,10 @@ Install a PyTorch build appropriate for your CPU, CUDA, or ROCm environment firs
 
 ```bash
 pip install openai-whisper qwen-asr sounddevice scipy evdev
+
+# Optional CPU-only neural VAD
+pip install fireredvad huggingface_hub
+huggingface-cli download FireRedTeam/FireRedVAD --local-dir ~/ai/models/fireredvad
 ```
 
 For the optional Gemini provider:
@@ -156,9 +174,18 @@ min_amplitude = 0.005
 mouse_device = /dev/input/by-id/YOUR_MOUSE-event-mouse
 button_code = 275
 grab_device = true
-mode = vad
+mode = neural_vad
 vad_silence_duration = 1.5
 vad_initial_silence_duration = 5.0
+max_recording_duration = 60.0
+
+[NeuralVAD]
+model_path = ~/ai/models/fireredvad/Stream-VAD
+input_sample_rate = 16000
+speech_threshold = 0.5
+smooth_window_size = 5
+min_speech_frames = 8
+min_silence_frames = 150
 
 [System]
 rocm_experimental = false
@@ -221,13 +248,15 @@ systemctl --user enable --now whisper-stt
 3. Speak.
 4. Release the button; the transcript is copied and pasted.
 
-### VAD mode
+### RMS-VAD and neural-VAD modes
 
 1. Focus a text field.
 2. Press the configured button once.
 3. Speak.
-4. Pause until the silence timeout, or press the button again to stop immediately.
+4. Pause until the configured silence timeout, or press the button again to stop immediately.
 5. The transcript is copied and pasted.
+
+For `neural_vad`, the journal also records FireRedVAD speech-start and speech-end events plus the stop reason.
 
 Configuration changes are read at service startup, so restart after changing language, provider, model, or input mode:
 

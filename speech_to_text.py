@@ -1,4 +1,6 @@
 import configparser
+import math
+import queue
 import os
 import subprocess
 import tempfile
@@ -34,12 +36,27 @@ GRAB_DEVICE = config.getboolean('Input', 'grab_device', fallback=True)
 MODE = config.get('Input', 'mode', fallback='push_to_talk')
 VAD_SILENCE_DURATION = config.getfloat('Input', 'vad_silence_duration', fallback=1.5)
 VAD_INITIAL_SILENCE_DURATION = config.getfloat('Input', 'vad_initial_silence_duration', fallback=5.0)
+MAX_RECORDING_DURATION = config.getfloat('Input', 'max_recording_duration', fallback=60.0)
+NEURAL_VAD_MODEL_PATH = os.path.expanduser(config.get('NeuralVAD', 'model_path', fallback='~/ai/models/fireredvad/Stream-VAD'))
+NEURAL_VAD_SAMPLE_RATE = config.getint('NeuralVAD', 'input_sample_rate', fallback=16000)
+NEURAL_VAD_THRESHOLD = config.getfloat('NeuralVAD', 'speech_threshold', fallback=0.5)
+NEURAL_VAD_SMOOTH_WINDOW_SIZE = config.getint('NeuralVAD', 'smooth_window_size', fallback=5)
+NEURAL_VAD_MIN_SPEECH_FRAMES = config.getint('NeuralVAD', 'min_speech_frames', fallback=8)
+NEURAL_VAD_MIN_SILENCE_FRAMES = config.getint(
+    'NeuralVAD',
+    'min_silence_frames',
+    fallback=math.ceil(VAD_SILENCE_DURATION * 100),
+)
 DEFAULT_PROVIDER = config.get('Providers', 'default', fallback='whisper').lower()
 GEMINI_MODEL = config.get('Gemini', 'model', fallback='gemini-3.5-transcribe')
 GEMINI_MODE = config.get('Gemini', 'transcription_mode', fallback='verbatim').lower()
 QWEN_MODEL = config.get('Qwen', 'model', fallback='Qwen/Qwen3-ASR-1.7B')
 
 VAD_MODE = (MODE == 'vad')
+NEURAL_VAD_MODE = (MODE == 'neural_vad')
+AUTO_STOP_MODE = VAD_MODE or NEURAL_VAD_MODE
+if MODE not in ('push_to_talk', 'vad', 'neural_vad'):
+    raise ValueError(f'Unsupported input mode: {MODE}')
 SESSION_TYPE = os.environ.get('XDG_SESSION_TYPE', 'wayland')
 GEMINI_LANGUAGE_CODES = {'de': 'de-DE', 'en': 'en-US', 'ja': 'ja-JP'}
 QWEN_LANGUAGE_NAMES = {'de': 'German', 'en': 'English', 'ja': 'Japanese'}
@@ -215,6 +232,54 @@ class GeminiProvider(TranscriptionProvider):
                 os.remove(temp_path)
 
 
+class NeuralVAD:
+    """CPU-only FireRed streaming VAD for a separately configured input mode."""
+
+    frame_samples = 400  # FireRedVAD: 25 ms window at 16 kHz
+    frame_shift_samples = 160  # FireRedVAD: 10 ms frame shift
+
+    def __init__(self):
+        if NEURAL_VAD_SAMPLE_RATE != 16000:
+            raise ValueError('FireRedVAD requires NeuralVAD.input_sample_rate = 16000')
+        from fireredvad import FireRedStreamVad, FireRedStreamVadConfig
+
+        config = FireRedStreamVadConfig(
+            use_gpu=False,
+            smooth_window_size=NEURAL_VAD_SMOOTH_WINDOW_SIZE,
+            speech_threshold=NEURAL_VAD_THRESHOLD,
+            min_speech_frame=NEURAL_VAD_MIN_SPEECH_FRAMES,
+            min_silence_frame=NEURAL_VAD_MIN_SILENCE_FRAMES,
+        )
+        print(f'Loading FireRedVAD on CPU from {NEURAL_VAD_MODEL_PATH}...')
+        started = time.monotonic()
+        self.model = FireRedStreamVad.from_pretrained(NEURAL_VAD_MODEL_PATH, config)
+        self.pending = np.empty(0, dtype=np.int16)
+        print(f'FireRedVAD ready: {time.monotonic() - started:.2f}s')
+
+    def reset(self):
+        self.model.reset()
+        self.pending = np.empty(0, dtype=np.int16)
+
+    def process(self, audio_chunk):
+        audio_chunk = np.asarray(audio_chunk, dtype=np.float32).reshape(-1)
+        if SAMPLE_RATE != NEURAL_VAD_SAMPLE_RATE:
+            divisor = math.gcd(SAMPLE_RATE, NEURAL_VAD_SAMPLE_RATE)
+            audio_chunk = signal.resample_poly(
+                audio_chunk,
+                NEURAL_VAD_SAMPLE_RATE // divisor,
+                SAMPLE_RATE // divisor,
+            ).astype(np.float32)
+        audio_chunk = np.clip(audio_chunk, -1.0, 1.0)
+        audio_chunk = (audio_chunk * 32767.0).astype(np.int16)
+        self.pending = np.concatenate((self.pending, audio_chunk))
+        results = []
+        while len(self.pending) >= self.frame_samples:
+            frame = self.pending[:self.frame_samples]
+            results.append(self.model.detect_frame(frame))
+            self.pending = self.pending[self.frame_shift_samples:]
+        return results
+
+
 PROVIDERS = {
     'whisper': WhisperProvider(),
     'qwen': QwenProvider(),
@@ -243,6 +308,8 @@ def provider_for(language_param):
 
 configured_provider = provider_for(LANGUAGE)
 PROVIDERS[configured_provider].prepare()
+if NEURAL_VAD_MODE:
+    neural_vad = NeuralVAD()
 print(f'Ready! Language: {LANGUAGE}, Provider: {configured_provider}, Mode: {MODE}')
 
 device = InputDevice(MOUSE_DEVICE)
@@ -255,17 +322,49 @@ audio_data = []
 last_audio_time = 0.0
 speech_detected = False
 stream = None
+neural_vad_queue = None
+neural_vad_stop_event = None
+recording_lock = threading.Lock()
+
 
 def audio_callback(indata, frames, time_info, status):
     global last_audio_time, speech_detected
     if status:
         print(status)
+    if not recording:
+        return
     audio_data.append(indata.copy())
     if VAD_MODE:
         rms = np.sqrt(np.mean(indata**2))
         if rms > MIN_AMPLITUDE:
-            last_audio_time = time.time()
+            last_audio_time = time.monotonic()
             speech_detected = True
+    elif NEURAL_VAD_MODE:
+        neural_vad_queue.put(indata[:, 0].copy())
+
+
+def neural_vad_worker(vad, audio_queue, stop_event):
+    global last_audio_time, speech_detected
+    while recording:
+        try:
+            audio_chunk = audio_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        for result in vad.process(audio_chunk):
+            if result.is_speech_start:
+                speech_detected = True
+                last_audio_time = time.monotonic()
+                print(
+                    f'Neural VAD: speech start '
+                    f'(probability={result.smoothed_prob:.2f})'
+                )
+            if result.is_speech_end:
+                print(
+                    f'Neural VAD: speech end '
+                    f'(probability={result.smoothed_prob:.2f})'
+                )
+                stop_event.set()
+                return
 
 def find_audio_device(name_pattern):
     devices = sd.query_devices()
@@ -274,27 +373,44 @@ def find_audio_device(name_pattern):
             return i
     return None
 
-def stop_and_transcribe():
+def stop_and_transcribe(reason='manual'):
     global recording, stream
-    stream.stop()
-    stream.close()
+    with recording_lock:
+        if not recording:
+            return
+        recording = False
+        current_stream, stream = stream, None
+    if current_stream is not None:
+        current_stream.stop()
+        current_stream.close()
     if os.path.exists(STATUS_FILE):
         os.remove(STATUS_FILE)
-    recording = False
     audio_array = np.concatenate(audio_data, axis=0).flatten()
-    threading.Thread(target=transcribe, args=(audio_array, LANGUAGE)).start()
+    print(f'Recording stopped: reason={reason}, audio={len(audio_array) / SAMPLE_RATE:.2f}s')
+    threading.Thread(target=transcribe, args=(audio_array, LANGUAGE), daemon=True).start()
+
 
 def vad_monitor():
-    global speech_detected
-    start = time.time()
+    start = time.monotonic()
     while recording:
         time.sleep(0.1)
-        since_last = time.time() - last_audio_time
-        since_start = time.time() - start
-        timeout = VAD_SILENCE_DURATION if speech_detected else VAD_INITIAL_SILENCE_DURATION
-        if since_start > timeout and since_last >= timeout:
-            stop_and_transcribe()
+        since_start = time.monotonic() - start
+        if MAX_RECORDING_DURATION > 0 and since_start >= MAX_RECORDING_DURATION:
+            stop_and_transcribe('maximum-duration')
             return
+        if NEURAL_VAD_MODE:
+            if neural_vad_stop_event.is_set():
+                stop_and_transcribe('neural-vad-silence')
+                return
+            if not speech_detected and since_start >= VAD_INITIAL_SILENCE_DURATION:
+                stop_and_transcribe('neural-vad-initial-timeout')
+                return
+        else:
+            since_last = time.monotonic() - last_audio_time
+            timeout = VAD_SILENCE_DURATION if speech_detected else VAD_INITIAL_SILENCE_DURATION
+            if since_start > timeout and since_last >= timeout:
+                stop_and_transcribe('rms-vad-timeout')
+                return
 
 def transcribe_audio(audio_array, language_param):
     provider_name = provider_for(language_param)
@@ -338,20 +454,35 @@ for event in device.read_loop():
     if event.type == ecodes.EV_KEY and event.code == BUTTON_CODE:
         if event.value == 1:
             if recording:
-                stop_and_transcribe()
+                stop_and_transcribe('manual-button')
             else:
                 audio_data = []
-                last_audio_time = time.time()
+                last_audio_time = time.monotonic()
                 speech_detected = False
-                stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, callback=audio_callback, device=find_audio_device(AUDIO_DEVICE))
+                if NEURAL_VAD_MODE:
+                    neural_vad.reset()
+                    neural_vad_queue = queue.Queue()
+                    neural_vad_stop_event = threading.Event()
+                stream = sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=CHANNELS,
+                    callback=audio_callback,
+                    device=find_audio_device(AUDIO_DEVICE),
+                )
+                recording = True
                 stream.start()
                 open(STATUS_FILE, 'w').close()
-                recording = True
-                if VAD_MODE:
+                if NEURAL_VAD_MODE:
+                    threading.Thread(
+                        target=neural_vad_worker,
+                        args=(neural_vad, neural_vad_queue, neural_vad_stop_event),
+                        daemon=True,
+                    ).start()
+                if AUTO_STOP_MODE:
                     threading.Thread(target=vad_monitor, daemon=True).start()
         elif event.value == 0 and recording:
-            if not VAD_MODE:
-                stop_and_transcribe()
+            if not AUTO_STOP_MODE:
+                stop_and_transcribe('push-to-talk-release')
     else:
         ui.write_event(event)
         ui.syn()
