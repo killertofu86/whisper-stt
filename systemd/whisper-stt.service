@@ -1,5 +1,5 @@
 [Unit]
-Description=Speech-to-text service using Whisper (mouse button 4 push-to-talk)
+Description=Speech-to-text service with configurable Whisper, Qwen, and Gemini providers
 After=sound.target
 Wants=sound.target
 

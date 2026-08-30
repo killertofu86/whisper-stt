@@ -37,11 +37,12 @@ VAD_INITIAL_SILENCE_DURATION = config.getfloat('Input', 'vad_initial_silence_dur
 DEFAULT_PROVIDER = config.get('Providers', 'default', fallback='whisper').lower()
 GEMINI_MODEL = config.get('Gemini', 'model', fallback='gemini-3.5-transcribe')
 GEMINI_MODE = config.get('Gemini', 'transcription_mode', fallback='verbatim').lower()
-FALLBACK_TO_WHISPER = config.getboolean('Gemini', 'fallback_to_whisper', fallback=True)
+QWEN_MODEL = config.get('Qwen', 'model', fallback='Qwen/Qwen3-ASR-1.7B')
 
 VAD_MODE = (MODE == 'vad')
 SESSION_TYPE = os.environ.get('XDG_SESSION_TYPE', 'wayland')
 GEMINI_LANGUAGE_CODES = {'de': 'de-DE', 'en': 'en-US', 'ja': 'ja-JP'}
+QWEN_LANGUAGE_NAMES = {'de': 'German', 'en': 'English', 'ja': 'Japanese'}
 
 if ROCM_EXPERIMENTAL:
     os.environ['TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL'] = '1'
@@ -49,17 +50,200 @@ if ROCM_EXPERIMENTAL:
 configured_language = LANGUAGE or 'auto'
 configured_provider = config.get('Providers', configured_language, fallback=DEFAULT_PROVIDER).lower()
 
-gemini_client = None
-if configured_provider == 'gemini':
-    print('Initializing Gemini client...')
-    gemini_started = time.monotonic()
-    from google import genai
-    gemini_client = genai.Client()
-    print(f'Gemini client ready: {time.monotonic() - gemini_started:.2f}s')
+class TranscriptionProvider:
+    fallback_provider = None
+    config_section = None
 
-print('Loading Whisper model...')
-model = whisper.load_model(MODEL_SIZE, download_root=MODEL_PATH)
-print(f'Ready! Model: {MODEL_SIZE}, Language: {LANGUAGE}, Provider: {configured_provider}, Mode: {MODE}')
+    def prepare(self):
+        pass
+
+    def prepare_audio(self, audio_array):
+        target_rate = config.getint(
+            self.config_section,
+            'input_sample_rate',
+            fallback=SAMPLE_RATE,
+        )
+        audio_array = np.asarray(audio_array, dtype=np.float32)
+        if target_rate != SAMPLE_RATE:
+            audio_array = signal.resample(
+                audio_array,
+                int(len(audio_array) * target_rate / SAMPLE_RATE),
+            ).astype(np.float32)
+        return audio_array, target_rate
+
+
+class LocalModelProvider(TranscriptionProvider):
+    model = None
+    model_name = ''
+
+    def get_model(self):
+        if self.model is None:
+            print(f'Loading {self.model_name} model...')
+            started = time.monotonic()
+            self.model = self.load_model()
+            print(f'{self.model_name} model ready: {time.monotonic() - started:.2f}s')
+        return self.model
+
+    def prepare(self):
+        self.get_model()
+
+
+class WhisperProvider(LocalModelProvider):
+    model_name = 'Whisper'
+    config_section = 'Whisper'
+
+    def load_model(self):
+        return whisper.load_model(MODEL_SIZE, download_root=MODEL_PATH)
+
+    def transcribe(self, audio_array, language_param):
+        audio_array, _ = self.prepare_audio(audio_array)
+        result = self.get_model().transcribe(
+            audio_array,
+            language=language_param,
+            fp16=False,
+        )
+        return result['text'].strip()
+
+
+class QwenProvider(LocalModelProvider):
+    model_name = 'Qwen ASR'
+    config_section = 'Qwen'
+
+    def load_model(self):
+        import torch
+        from qwen_asr import Qwen3ASRModel
+
+        return Qwen3ASRModel.from_pretrained(
+            QWEN_MODEL,
+            dtype=torch.bfloat16,
+            device_map='cuda:0',
+        )
+
+    def transcribe(self, audio_array, language_param):
+        audio_array, sample_rate = self.prepare_audio(audio_array)
+        language = QWEN_LANGUAGE_NAMES.get(language_param)
+        result = self.get_model().transcribe(
+            audio=(audio_array, sample_rate),
+            language=language,
+        )[0]
+        return result.text.strip()
+
+
+class GeminiProvider(TranscriptionProvider):
+    config_section = 'Gemini'
+
+    def __init__(self):
+        self.client = None
+
+    def get_client(self):
+        if self.client is None:
+            print('Initializing Gemini client...')
+            started = time.monotonic()
+            from google import genai
+
+            self.client = genai.Client()
+            print(f'Gemini client ready: {time.monotonic() - started:.2f}s')
+        return self.client
+
+    def prepare(self):
+        self.get_client()
+
+    def delete_upload(self, file_name):
+        started = time.monotonic()
+        try:
+            self.get_client().files.delete(name=file_name)
+            print(f'Gemini cleanup complete: {time.monotonic() - started:.2f}s')
+        except Exception as error:
+            print(f'Warning: could not delete Gemini upload: {error}')
+
+    def transcribe(self, audio_array, language_param):
+        audio_array, sample_rate = self.prepare_audio(audio_array)
+        client = self.get_client()
+        total_started = time.monotonic()
+        temp_path = None
+        uploaded_file = None
+        wav_elapsed = 0.0
+        upload_elapsed = 0.0
+        api_elapsed = 0.0
+        try:
+            wav_started = time.monotonic()
+            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_file:
+                temp_path = temp_file.name
+            wavfile.write(temp_path, sample_rate, audio_array)
+            wav_elapsed = time.monotonic() - wav_started
+
+            upload_started = time.monotonic()
+            uploaded_file = client.files.upload(file=temp_path)
+            upload_elapsed = time.monotonic() - upload_started
+
+            transcription_config = {'language_codes': []}
+            language_code = GEMINI_LANGUAGE_CODES.get(language_param)
+            if language_code:
+                transcription_config['language_codes'] = [language_code]
+            if GEMINI_MODE == 'smart':
+                transcription_config['mode'] = 'smart'
+            elif GEMINI_MODE == 'verbatim':
+                transcription_config['mode'] = {'type': 'verbatim'}
+            else:
+                raise ValueError(f'Unsupported Gemini transcription mode: {GEMINI_MODE}')
+
+            api_started = time.monotonic()
+            interaction = client.interactions.create(
+                model=GEMINI_MODEL,
+                input=[{
+                    'type': 'audio',
+                    'uri': uploaded_file.uri,
+                    'mime_type': uploaded_file.mime_type,
+                }],
+                generation_config={'transcription_config': transcription_config},
+            )
+            api_elapsed = time.monotonic() - api_started
+            return interaction.output_text.strip()
+        finally:
+            total_elapsed = time.monotonic() - total_started
+            print(
+                f'Gemini timing: wav={wav_elapsed:.2f}s, upload={upload_elapsed:.2f}s, '
+                f'api={api_elapsed:.2f}s, ready={total_elapsed:.2f}s'
+            )
+            if uploaded_file is not None:
+                threading.Thread(
+                    target=self.delete_upload,
+                    args=(uploaded_file.name,),
+                    daemon=True,
+                ).start()
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+
+PROVIDERS = {
+    'whisper': WhisperProvider(),
+    'qwen': QwenProvider(),
+    'gemini': GeminiProvider(),
+}
+for provider_name, provider in PROVIDERS.items():
+    fallback_name = config.get(
+        provider.config_section,
+        'fallback_provider',
+        fallback='',
+    ).strip().lower() or None
+    if fallback_name == provider_name:
+        raise ValueError(f'{provider_name} cannot fall back to itself')
+    if fallback_name is not None and fallback_name not in PROVIDERS:
+        raise ValueError(f'Unknown fallback provider: {fallback_name}')
+    provider.fallback_provider = fallback_name
+
+
+def provider_for(language_param):
+    language_key = language_param or 'auto'
+    provider = config.get('Providers', language_key, fallback=DEFAULT_PROVIDER).lower()
+    if provider not in PROVIDERS:
+        raise ValueError(f'Unsupported transcription provider: {provider}')
+    return provider
+
+
+configured_provider = provider_for(LANGUAGE)
+PROVIDERS[configured_provider].prepare()
+print(f'Ready! Language: {LANGUAGE}, Provider: {configured_provider}, Mode: {MODE}')
 
 device = InputDevice(MOUSE_DEVICE)
 if GRAB_DEVICE:
@@ -112,106 +296,22 @@ def vad_monitor():
             stop_and_transcribe()
             return
 
-def provider_for(language_param):
-    language_key = language_param or 'auto'
-    provider = config.get('Providers', language_key, fallback=DEFAULT_PROVIDER).lower()
-    if provider not in {'whisper', 'gemini'}:
-        raise ValueError(f'Unsupported transcription provider: {provider}')
-    return provider
-
-def transcribe_whisper(audio_array, language_param):
-    result = model.transcribe(audio_array, language=language_param, fp16=False)
-    return result['text'].strip()
-
-def get_gemini_client():
-    global gemini_client
-    if gemini_client is None:
-        from google import genai
-        gemini_client = genai.Client()
-    return gemini_client
-
-def delete_gemini_upload(client, file_name):
-    started = time.monotonic()
-    try:
-        client.files.delete(name=file_name)
-        print(f'Gemini cleanup complete: {time.monotonic() - started:.2f}s')
-    except Exception as error:
-        print(f'Warning: could not delete Gemini upload: {error}')
-
-def transcribe_gemini(audio_array, language_param):
-    client = get_gemini_client()
-    total_started = time.monotonic()
-    temp_path = None
-    uploaded_file = None
-    wav_elapsed = 0.0
-    upload_elapsed = 0.0
-    api_elapsed = 0.0
-    try:
-        wav_started = time.monotonic()
-        with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as temp_file:
-            temp_path = temp_file.name
-        wavfile.write(temp_path, 16000, np.asarray(audio_array, dtype=np.float32))
-        wav_elapsed = time.monotonic() - wav_started
-
-        upload_started = time.monotonic()
-        uploaded_file = client.files.upload(file=temp_path)
-        upload_elapsed = time.monotonic() - upload_started
-
-        transcription_config = {'language_codes': []}
-        language_code = GEMINI_LANGUAGE_CODES.get(language_param)
-        if language_code:
-            transcription_config['language_codes'] = [language_code]
-        if GEMINI_MODE == 'smart':
-            transcription_config['mode'] = 'smart'
-        elif GEMINI_MODE == 'verbatim':
-            transcription_config['mode'] = {'type': 'verbatim'}
-        else:
-            raise ValueError(f'Unsupported Gemini transcription mode: {GEMINI_MODE}')
-
-        api_started = time.monotonic()
-        interaction = client.interactions.create(
-            model=GEMINI_MODEL,
-            input=[{
-                'type': 'audio',
-                'uri': uploaded_file.uri,
-                'mime_type': uploaded_file.mime_type,
-            }],
-            generation_config={'transcription_config': transcription_config},
-        )
-        api_elapsed = time.monotonic() - api_started
-        return interaction.output_text.strip()
-    finally:
-        total_elapsed = time.monotonic() - total_started
-        print(
-            f'Gemini timing: wav={wav_elapsed:.2f}s, upload={upload_elapsed:.2f}s, '
-            f'api={api_elapsed:.2f}s, ready={total_elapsed:.2f}s'
-        )
-        if uploaded_file is not None:
-            threading.Thread(
-                target=delete_gemini_upload,
-                args=(client, uploaded_file.name),
-                daemon=True,
-            ).start()
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-
 def transcribe_audio(audio_array, language_param):
-    provider = provider_for(language_param)
+    provider_name = provider_for(language_param)
+    provider = PROVIDERS[provider_name]
     started = time.monotonic()
     try:
-        if provider == 'gemini':
-            text = transcribe_gemini(audio_array, language_param)
-        else:
-            text = transcribe_whisper(audio_array, language_param)
+        text = provider.transcribe(audio_array, language_param)
     except Exception as error:
-        if provider != 'gemini' or not FALLBACK_TO_WHISPER:
+        fallback_name = provider.fallback_provider
+        if fallback_name is None:
             raise
-        print(f'Gemini transcription failed, falling back to Whisper: {error}')
-        provider = 'whisper-fallback'
-        text = transcribe_whisper(audio_array, language_param)
+        print(f'{provider_name.capitalize()} transcription failed, falling back to {fallback_name.capitalize()}: {error}')
+        provider_name = f'{fallback_name}-fallback'
+        text = PROVIDERS[fallback_name].transcribe(audio_array, language_param)
     elapsed = time.monotonic() - started
-    duration = len(audio_array) / 16000
-    print(f'Transcription complete: provider={provider}, language={language_param or "auto"}, audio={duration:.2f}s, latency={elapsed:.2f}s')
+    duration = len(audio_array) / SAMPLE_RATE
+    print(f'Transcription complete: provider={provider_name}, language={language_param or "auto"}, audio={duration:.2f}s, latency={elapsed:.2f}s')
     return text
 
 def paste_text(text):
@@ -224,7 +324,6 @@ def paste_text(text):
 
 def transcribe(audio_array, language_param):
     try:
-        audio_array = signal.resample(audio_array, int(len(audio_array) * 16000 / SAMPLE_RATE))
         text = transcribe_audio(audio_array, language_param)
         subprocess.run(['paplay', '--volume=32768', BEEP_SOUND])
         paste_text(text)

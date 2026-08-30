@@ -1,16 +1,16 @@
-# Speech-to-Text for Linux (Whisper + optional Gemini)
+# Speech-to-Text for Linux (Whisper, Qwen ASR, and Gemini)
 
 A system-wide speech-to-text tool for Linux. It records from a configurable microphone, transcribes the audio, copies the result to the clipboard, and pastes it into the active application.
 
-Local OpenAI Whisper remains the default provider. Google Gemini Transcribe can optionally be selected globally or only for specific languages.
+Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI Whisper and Google Gemini Transcribe can be selected globally or per language.
 
 ## Features
 
-- **Local-first transcription** with OpenAI Whisper
-- **Optional Gemini Transcribe provider** with automatic Whisper fallback
-- **Per-language provider selection**, for example Whisper for German and Gemini for Japanese
+- **Local-first transcription** with Qwen3-ASR-1.7B or OpenAI Whisper
+- **Optional Gemini Transcribe provider** with configurable fallback providers
+- **Per-language provider selection**, for example Qwen for German and Whisper or Gemini for another language
 - **Push-to-talk** or **VAD mode** (voice activity detection with automatic stop on silence)
-- GPU-accelerated Whisper transcription (tested with AMD ROCm)
+- GPU-accelerated local transcription with Qwen or Whisper (tested with AMD ROCm)
 - Language selection: automatic detection, English, German, and Japanese
 - Clipboard workflow with automatic paste
 - Wayland and X11 support
@@ -47,6 +47,7 @@ vad_initial_silence_duration = 5.0
 - PipeWire, PulseAudio, or another backend supported by `sounddevice`
 - PyTorch suitable for the available hardware
 - Optional: Waybar and rofi
+- Qwen ASR: the `qwen-asr` package and a compatible PyTorch installation
 - Optional for Gemini: a Gemini API key and the `google-genai` package
 
 The current setup is tested on Arch Linux, Wayland/niri, an AMD Radeon 7900 XTX, and ROCm.
@@ -72,7 +73,7 @@ source ~/.local/share/venvs/whisper-stt/bin/activate
 Install a PyTorch build appropriate for your CPU, CUDA, or ROCm environment first. Then install the base dependencies:
 
 ```bash
-pip install openai-whisper sounddevice scipy evdev
+pip install openai-whisper qwen-asr sounddevice scipy evdev
 ```
 
 For the optional Gemini provider:
@@ -124,14 +125,24 @@ language = auto
 model_path = /home/YOUR_USER/.cache/whisper
 
 [Providers]
-default = whisper
+default = qwen
 # Optional language-specific overrides:
+# de = whisper
 # ja = gemini
+
+[Whisper]
+input_sample_rate = 16000
+
+[Qwen]
+model = Qwen/Qwen3-ASR-1.7B
+input_sample_rate = 16000
+fallback_provider = whisper
 
 [Gemini]
 model = gemini-3.5-transcribe
 transcription_mode = verbatim
-fallback_to_whisper = true
+input_sample_rate = 16000
+fallback_provider = whisper
 
 [Audio]
 sample_rate = 48000
@@ -156,15 +167,16 @@ status_file = /tmp/whisper-recording
 
 `language` accepts `auto`, `en`, `de`, or `ja`. Provider entries use the same names. Any language without an explicit override inherits `default`.
 
-For example, this keeps Whisper as the global default and uses Gemini only for Japanese:
+For example, this uses Qwen globally, Whisper for German, and Gemini for Japanese:
 
 ```ini
 [Providers]
-default = whisper
+default = qwen
+de = whisper
 ja = gemini
 ```
 
-Whisper is still loaded when Gemini is active because it is used as the configured fallback.
+Each provider receives the original recording. Its `input_sample_rate` setting controls provider-specific resampling. `fallback_provider` is configured independently in each provider section; leave it empty to disable fallback.
 
 ### 6. Optional Gemini credentials
 
@@ -234,23 +246,22 @@ journalctl --user -u whisper-stt -f
 Successful transcriptions include the selected provider, language, audio duration, and latency:
 
 ```text
-Transcription complete: provider=whisper, language=de, audio=4.71s, latency=0.73s
-Transcription complete: provider=gemini, language=ja, audio=4.50s, latency=5.98s
+Transcription complete: provider=qwen, language=de, audio=4.71s, latency=0.36s
+Transcription complete: provider=whisper, language=ja, audio=4.50s, latency=0.98s
 ```
 
 Gemini currently also logs temporary timing details for WAV creation, upload, API processing, and asynchronous remote-file cleanup. Cloud latency depends on network and API response times.
 
-If Gemini fails and `fallback_to_whisper = true`, the error is logged and the same recording is transcribed locally with Whisper.
+If a provider fails and its `fallback_provider` is configured, the error is logged and the same recording is passed to that provider. For example, `fallback_provider = whisper` uses local Whisper as the fallback for Qwen or Gemini.
 
 ## Performance
 
-Example local Whisper latency on an AMD Radeon 7900 XTX with ROCm:
+Example local latency on an AMD Radeon 7900 XTX with ROCm:
 
-- Small: approximately 0.48 seconds
-- Medium: approximately 0.77 seconds
-- Large: approximately 0.95 seconds
+- Qwen3-ASR-1.7B: approximately 0.25 seconds after warm-up for a short clip
+- Whisper large-v3-turbo: approximately 0.95 seconds in the previous setup
 
-These are environment-specific measurements. Gemini is a cloud provider and generally has higher latency due to upload and remote processing.
+These are environment-specific measurements. Gemini is a cloud provider and generally has higher latency due to upload and remote processing. Model loading happens once when the selected provider starts.
 
 ## Known issues
 
@@ -271,6 +282,7 @@ This project was developed using [SolveIt](https://github.com/openai/whisper)
 
 Built with:
 
+- [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)
 - [OpenAI Whisper](https://github.com/openai/whisper)
 - [Google Gen AI SDK](https://github.com/googleapis/python-genai)
 - AMD ROCm
