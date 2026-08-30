@@ -1,83 +1,106 @@
-# Whisper Speech-to-Text for Linux (Wayland)
+# Speech-to-Text for Linux (Whisper + optional Gemini)
 
-A system-wide speech-to-text solution for Linux using OpenAI's Whisper model with GPU acceleration.
+A system-wide speech-to-text tool for Linux. It records from a configurable microphone, transcribes the audio, copies the result to the clipboard, and pastes it into the active application.
+
+Local OpenAI Whisper remains the default provider. Google Gemini Transcribe can optionally be selected globally or only for specific languages.
 
 ## Features
 
-- 🎤 **Push-to-talk** or **VAD mode** (voice activity detection - auto-stop on silence)
-- 🚀 GPU-accelerated transcription (~0.95s latency with AMD ROCm)
-- 🌍 Multi-language support (auto-detect, English, German, Japanese)
-- 📊 Waybar integration with visual indicators
-- ⚙️ Configurable model sizes (small/medium/large)
-- 🔄 Automatic audio device detection
-- 📋 Clipboard workflow with auto-paste
-- 🎯 Silence detection to skip empty recordings
-- 🖥️ Works on both Wayland and X11 (auto-detects)
+- **Local-first transcription** with OpenAI Whisper
+- **Optional Gemini Transcribe provider** with automatic Whisper fallback
+- **Per-language provider selection**, for example Whisper for German and Gemini for Japanese
+- **Push-to-talk** or **VAD mode** (voice activity detection with automatic stop on silence)
+- GPU-accelerated Whisper transcription (tested with AMD ROCm)
+- Language selection: automatic detection, English, German, and Japanese
+- Clipboard workflow with automatic paste
+- Wayland and X11 support
+- Configurable audio device, mouse button, model, and VAD thresholds
+- Provider, audio-duration, and latency logging through the systemd journal
 
-## Modes
+## Input modes
 
-### Push-to-talk (default)
-Hold button → speak → release → transcription starts.
+### Push-to-talk
 
-### VAD mode (Voice Activity Detection)
-Press button once → speak → auto-stops after configurable silence duration (default: 1.5s).
-Press button again during recording to manually stop and transcribe immediately.
-Great for longer dictation - no need to hold the button.
+Hold the configured button, speak, then release it to start transcription.
 
-Set in config:
+### VAD mode
+
+Press the button once and speak. Recording stops automatically after the configured silence duration. Pressing the button a second time stops and transcribes immediately.
+
 ```ini
 [Input]
-mode = vad                          # or push_to_talk
-vad_silence_duration = 1.5          # seconds of silence before auto-stop (after speech detected)
-vad_initial_silence_duration = 5.0  # seconds to wait before auto-stop if no speech detected yet
+mode = vad
+vad_silence_duration = 1.5
+vad_initial_silence_duration = 5.0
 ```
 
-### Display Server Support
-- Wayland: uses wl-copy + dotool
-- X11: uses xclip + xdotool
-- Auto-detects via XDG_SESSION_TYPE environment variable
+## Display-server support
+
+- Wayland: `wl-copy` and `dotool`
+- X11: `xclip` and `xdotool`
+- Selected automatically using `XDG_SESSION_TYPE`
 
 ## Requirements
 
-- Arch Linux (or similar)
-- Wayland compositor (tested with niri)
-- AMD GPU with ROCm support (or adapt for CUDA/CPU)
-- Python 3.11+
-- Waybar (optional, for UI integration)
+- Linux with Python 3.11+
+- An input device readable through `evdev`
+- PipeWire, PulseAudio, or another backend supported by `sounddevice`
+- PyTorch suitable for the available hardware
+- Optional: Waybar and rofi
+- Optional for Gemini: a Gemini API key and the `google-genai` package
+
+The current setup is tested on Arch Linux, Wayland/niri, an AMD Radeon 7900 XTX, and ROCm.
 
 ## Installation
 
-1. Clone the repository:
+### 1. Clone the repository
+
 ```bash
 git clone https://github.com/killertofu86/whisper-stt.git
 cd whisper-stt
 ```
 
-2. Create Python virtual environment:
+### 2. Create a virtual environment
+
 ```bash
-python3.11 -m venv ~/coding/python/venv/whisper-stt
-source ~/coding/python/venv/whisper-stt/bin/activate
+python3.11 -m venv ~/.local/share/venvs/whisper-stt
+source ~/.local/share/venvs/whisper-stt/bin/activate
 ```
 
-3. Install dependencies:
+### 3. Install Python dependencies
+
+Install a PyTorch build appropriate for your CPU, CUDA, or ROCm environment first. Then install the base dependencies:
+
 ```bash
-pip install torch torchvision --index-url https://download.pytorch.org/whl/nightly/rocm7.0
 pip install openai-whisper sounddevice scipy evdev
 ```
 
-4. Install system dependencies:
+For the optional Gemini provider:
+
 ```bash
-# Wayland:
+pip install google-genai
+```
+
+### 4. Install system dependencies
+
+On Arch Linux:
+
+```bash
+# Wayland
 sudo pacman -S wl-clipboard rofi dotool
-# X11:
+
+# X11 alternatives
 sudo pacman -S xclip xdotool
 ```
 
-5. Enable and start the dotool daemon:
+Enable the dotool daemon when using Wayland:
+
 ```bash
 systemctl --user enable --now dotool
 ```
-If no systemd service exists, create `~/.config/systemd/user/dotool.service`:
+
+If the package does not provide a user unit, create `~/.config/systemd/user/dotool.service`:
+
 ```ini
 [Unit]
 Description=Dotool daemon for input simulation
@@ -90,96 +113,165 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-6. Create config directory and copy config file:
-```bash
-mkdir -p ~/.config/whisper-stt
-cp config.ini ~/.config/whisper-stt/
-```
+### 5. Create the configuration
 
-7. Edit the config file to match your setup (audio device, mouse button, etc.)
-
-8. Copy systemd service file:
-```bash
-cp systemd/whisper-stt.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now whisper-stt
-```
-
-9. (Optional) Install waybar scripts:
-```bash
-mkdir -p ~/scripts/whisper
-cp scripts/* ~/scripts/whisper/
-chmod +x ~/scripts/whisper/*.sh
-```
-
-## Configuration
-
-Edit `~/.config/whisper-stt/config.ini` to customize:
+Create `~/.config/whisper-stt/config.ini` and adapt the device paths and thresholds:
 
 ```ini
 [Model]
-size = large                  # small / medium / large / large-v3-turbo
-language = auto               # auto / en / de / ja
+size = large-v3-turbo
+language = auto
+model_path = /home/YOUR_USER/.cache/whisper
+
+[Providers]
+default = whisper
+# Optional language-specific overrides:
+# ja = gemini
+
+[Gemini]
+model = gemini-3.5-transcribe
+transcription_mode = verbatim
+fallback_to_whisper = true
 
 [Audio]
-audio_device = CORSAIR        # partial name match of your mic
 sample_rate = 48000
-min_amplitude = 0.005         # VAD/silence threshold (tune to your environment)
+channels = 1
+audio_device = default
+beep_sound = /usr/share/sounds/freedesktop/stereo/complete.oga
+min_duration = 0.3
+min_amplitude = 0.005
 
 [Input]
-button_code = 275             # evdev code of your mouse button
-mode = vad                          # push_to_talk / vad
-vad_silence_duration = 1.5          # silence timeout after speech onset
-vad_initial_silence_duration = 5.0  # silence timeout before first speech (longer grace period)
+mouse_device = /dev/input/by-id/YOUR_MOUSE-event-mouse
+button_code = 275
+grab_device = true
+mode = vad
+vad_silence_duration = 1.5
+vad_initial_silence_duration = 5.0
+
+[System]
+rocm_experimental = false
+status_file = /tmp/whisper-recording
+```
+
+`language` accepts `auto`, `en`, `de`, or `ja`. Provider entries use the same names. Any language without an explicit override inherits `default`.
+
+For example, this keeps Whisper as the global default and uses Gemini only for Japanese:
+
+```ini
+[Providers]
+default = whisper
+ja = gemini
+```
+
+Whisper is still loaded when Gemini is active because it is used as the configured fallback.
+
+### 6. Optional Gemini credentials
+
+Store the key outside the repository and restrict its permissions:
+
+```bash
+mkdir -p ~/.config/whisper-stt
+printf 'GEMINI_API_KEY=%s\n' 'YOUR_API_KEY' > ~/.config/whisper-stt/environment
+chmod 600 ~/.config/whisper-stt/environment
+```
+
+Do not commit this file.
+
+### 7. Install the systemd user service
+
+Copy the included service and edit `ExecStart` and `WorkingDirectory` to match your clone and virtual-environment locations:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/whisper-stt.service ~/.config/systemd/user/
+```
+
+When using Gemini, add this line to the service's `[Service]` section:
+
+```ini
+EnvironmentFile=%h/.config/whisper-stt/environment
+```
+
+Then enable the service:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now whisper-stt
 ```
 
 ## Usage
 
 ### Push-to-talk
-1. Press and hold your configured mouse button
-2. Speak your text
-3. Release → text is transcribed and pasted
+
+1. Focus a text field.
+2. Hold the configured mouse button.
+3. Speak.
+4. Release the button; the transcript is copied and pasted.
 
 ### VAD mode
-1. Click into a text field
-2. Press button once
-3. Speak (as long as you want)
-4. Either pause for ~1.5s (auto-stop) or press button again (manual stop) → transcribe and paste
 
-Use waybar buttons (if configured) to:
-- Toggle service on/off
-- Switch model sizes
-- Change language modes
+1. Focus a text field.
+2. Press the configured button once.
+3. Speak.
+4. Pause until the silence timeout, or press the button again to stop immediately.
+5. The transcript is copied and pasted.
+
+Configuration changes are read at service startup, so restart after changing language, provider, model, or input mode:
+
+```bash
+systemctl --user restart whisper-stt
+```
+
+## Logging and troubleshooting
+
+The service sends Python output and errors to the systemd journal. Follow it live with:
+
+```bash
+journalctl --user -u whisper-stt -f
+```
+
+Successful transcriptions include the selected provider, language, audio duration, and latency:
+
+```text
+Transcription complete: provider=whisper, language=de, audio=4.71s, latency=0.73s
+Transcription complete: provider=gemini, language=ja, audio=4.50s, latency=5.98s
+```
+
+Gemini currently also logs temporary timing details for WAV creation, upload, API processing, and asynchronous remote-file cleanup. Cloud latency depends on network and API response times.
+
+If Gemini fails and `fallback_to_whisper = true`, the error is logged and the same recording is transcribed locally with Whisper.
 
 ## Performance
 
-With AMD 7900 XTX and ROCm 7.02:
-- Small model: ~0.48s
-- Medium model: ~0.77s
-- Large model: ~0.95s
+Example local Whisper latency on an AMD Radeon 7900 XTX with ROCm:
 
-## Known Issues
+- Small: approximately 0.48 seconds
+- Medium: approximately 0.77 seconds
+- Large: approximately 0.95 seconds
 
-- Chrome requires FFMSB extension to prevent back navigation
-- Some applications may lose focus after recording
+These are environment-specific measurements. Gemini is a cloud provider and generally has higher latency due to upload and remote processing.
 
-## License & Usage
+## Known issues
 
-This code is provided as-is for anyone to use, fork, or modify. Feel free to ask questions or submit issues, but please note:
+- Some mouse buttons trigger browser navigation; browser configuration or an extension may be needed.
+- Some applications may lose focus during recording and require refocusing before paste.
+- Input-device paths under `/dev/input/by-id/` vary by system.
+- The included systemd service contains example paths that must be adapted to the local installation.
 
-**I am not actively developing features for others.** This is a personal project that I'm sharing with the community. You're welcome to fork and adapt it for your own needs.
+## License and usage
+
+This code is provided as-is for anyone to use, fork, or modify. Issues and pull requests are welcome, but this remains a personal project rather than a supported product.
 
 ## Development
 
-This project was developed using [this Solveit notebook](https://share.solve.it.com/d/e1120924ec9fcd902adfdeeda97bdd16), which contains the full development process and discussions.
+This project was developed using [SolveIt](https://github.com/openai/whisper)
 
 ## Credits
 
 Built with:
+
 - [OpenAI Whisper](https://github.com/openai/whisper)
+- [Google Gen AI SDK](https://github.com/googleapis/python-genai)
 - AMD ROCm
-- Various open-source Linux tools
-
----
-
-*If you find this useful, feel free to star the repo or share it with others!*
+- `sounddevice`, SciPy, evdev, wl-clipboard, dotool, xclip, and xdotool
