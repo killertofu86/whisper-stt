@@ -2,6 +2,7 @@ import configparser
 import math
 import queue
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -11,7 +12,7 @@ import numpy as np
 import sounddevice as sd
 import whisper
 from evdev import InputDevice, ecodes, UInput
-from scipy import signal
+from scipy import signal as scipy_signal
 from scipy.io import wavfile
 
 # Read configuration
@@ -85,7 +86,7 @@ class TranscriptionProvider:
         )
         audio_array = np.asarray(audio_array, dtype=np.float32)
         if target_rate != SAMPLE_RATE:
-            audio_array = signal.resample(
+            audio_array = scipy_signal.resample(
                 audio_array,
                 int(len(audio_array) * target_rate / SAMPLE_RATE),
             ).astype(np.float32)
@@ -268,7 +269,7 @@ class NeuralVAD:
         audio_chunk = np.asarray(audio_chunk, dtype=np.float32).reshape(-1)
         if SAMPLE_RATE != NEURAL_VAD_SAMPLE_RATE:
             divisor = math.gcd(SAMPLE_RATE, NEURAL_VAD_SAMPLE_RATE)
-            audio_chunk = signal.resample_poly(
+            audio_chunk = scipy_signal.resample_poly(
                 audio_chunk,
                 NEURAL_VAD_SAMPLE_RATE // divisor,
                 SAMPLE_RATE // divisor,
@@ -310,10 +311,18 @@ if NEURAL_VAD_MODE:
     neural_vad = NeuralVAD()
 print(f'Ready! Language: {LANGUAGE}, Provider: {CONFIGURED_PROVIDER}, Mode: {MODE}')
 
-device = InputDevice(MOUSE_DEVICE)
-if GRAB_DEVICE:
-    ui = UInput.from_device(device)
-    device.grab()
+device = None
+ui = None
+if MOUSE_DEVICE and os.path.exists(MOUSE_DEVICE):
+    try:
+        device = InputDevice(MOUSE_DEVICE)
+        if GRAB_DEVICE:
+            ui = UInput.from_device(device)
+            device.grab()
+    except OSError as error:
+        print(f'Mouse input unavailable ({MOUSE_DEVICE}): {error}')
+else:
+    print(f'Mouse input unavailable ({MOUSE_DEVICE}); waiting for signal trigger')
 
 recording = False
 audio_data = []
@@ -410,6 +419,51 @@ def vad_monitor():
                 stop_and_transcribe('rms-vad-timeout')
                 return
 
+def start_recording():
+    global audio_data, last_audio_time, speech_detected, stream, recording
+    global neural_vad_queue, neural_vad_stop_event
+    with recording_lock:
+        if recording:
+            return
+        audio_data = []
+        last_audio_time = time.monotonic()
+        speech_detected = False
+        if NEURAL_VAD_MODE:
+            neural_vad.reset()
+            neural_vad_queue = queue.Queue()
+            neural_vad_stop_event = threading.Event()
+        stream = sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            callback=audio_callback,
+            device=find_audio_device(AUDIO_DEVICE),
+        )
+        recording = True
+        stream.start()
+        open(STATUS_FILE, 'w').close()
+    print('Recording started')
+    if NEURAL_VAD_MODE:
+        threading.Thread(
+            target=neural_vad_worker,
+            args=(neural_vad, neural_vad_queue, neural_vad_stop_event),
+            daemon=True,
+        ).start()
+    if AUTO_STOP_MODE:
+        threading.Thread(target=vad_monitor, daemon=True).start()
+
+
+def toggle_recording(reason='manual'):
+    if recording:
+        stop_and_transcribe(reason)
+    else:
+        start_recording()
+
+
+def handle_recording_signal(signum, frame):
+    print('Recording toggle requested by SIGUSR1')
+    toggle_recording('manual-signal')
+
+
 def transcribe_audio(audio_array, language_param):
     provider_name = CONFIGURED_PROVIDER
     provider = PROVIDERS[provider_name]
@@ -447,40 +501,24 @@ def transcribe(audio_array, language_param):
 
 subprocess.run(['paplay', '--volume=32768', BEEP_SOUND])
 
-stream = None
-for event in device.read_loop():
+signal.signal(signal.SIGUSR1, handle_recording_signal)
+
+
+def handle_mouse_event(event):
     if event.type == ecodes.EV_KEY and event.code == BUTTON_CODE:
         if event.value == 1:
-            if recording:
-                stop_and_transcribe('manual-button')
-            else:
-                audio_data = []
-                last_audio_time = time.monotonic()
-                speech_detected = False
-                if NEURAL_VAD_MODE:
-                    neural_vad.reset()
-                    neural_vad_queue = queue.Queue()
-                    neural_vad_stop_event = threading.Event()
-                stream = sd.InputStream(
-                    samplerate=SAMPLE_RATE,
-                    channels=CHANNELS,
-                    callback=audio_callback,
-                    device=find_audio_device(AUDIO_DEVICE),
-                )
-                recording = True
-                stream.start()
-                open(STATUS_FILE, 'w').close()
-                if NEURAL_VAD_MODE:
-                    threading.Thread(
-                        target=neural_vad_worker,
-                        args=(neural_vad, neural_vad_queue, neural_vad_stop_event),
-                        daemon=True,
-                    ).start()
-                if AUTO_STOP_MODE:
-                    threading.Thread(target=vad_monitor, daemon=True).start()
+            toggle_recording('manual-button')
         elif event.value == 0 and recording:
             if not AUTO_STOP_MODE:
                 stop_and_transcribe('push-to-talk-release')
-    else:
+    elif ui is not None:
         ui.write_event(event)
         ui.syn()
+
+
+if device is None:
+    while True:
+        signal.pause()
+else:
+    for event in device.read_loop():
+        handle_mouse_event(event)
