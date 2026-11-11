@@ -57,6 +57,16 @@ NEURAL_VAD_MAX_SPEECH_FRAMES = config.getint(
 GEMINI_MODEL = config.get('Gemini', 'model', fallback='gemini-3.5-transcribe')
 GEMINI_MODE = config.get('Gemini', 'transcription_mode', fallback='verbatim').lower()
 QWEN_MODEL = config.get('Qwen', 'model', fallback='Qwen/Qwen3-ASR-1.7B')
+REAZON_NEMO_MODEL = config.get(
+    'ReazonNemo',
+    'model',
+    fallback='reazon-research/reazonspeech-nemo-v2',
+)
+KOTOBA_MODEL = config.get(
+    'Kotoba',
+    'model',
+    fallback='kotoba-tech/kotoba-whisper-v2.1',
+)
 
 VAD_MODE = (MODE == 'vad')
 NEURAL_VAD_MODE = (MODE == 'neural_vad')
@@ -148,6 +158,81 @@ class QwenProvider(LocalModelProvider):
             language=language,
         )[0]
         return result.text.strip()
+
+
+class ReazonNemoProvider(LocalModelProvider):
+    """Japanese FastConformer-RNNT model released by ReazonSpeech."""
+
+    model_name = 'ReazonSpeech NeMo'
+    config_section = 'ReazonNemo'
+
+    def load_model(self):
+        import torch
+        from nemo.collections.asr.models import EncDecRNNTBPEModel
+
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        if os.path.isfile(REAZON_NEMO_MODEL):
+            return EncDecRNNTBPEModel.restore_from(
+                REAZON_NEMO_MODEL,
+                map_location=device,
+            ).eval()
+        return EncDecRNNTBPEModel.from_pretrained(
+            REAZON_NEMO_MODEL,
+            map_location=device,
+        ).eval()
+
+    def transcribe(self, audio_array, language_param):
+        if language_param not in (None, 'ja'):
+            raise ValueError('ReazonSpeech NeMo supports Japanese only')
+        audio_array, _ = self.prepare_audio(audio_array)
+        import torch
+
+        waveform = torch.from_numpy(audio_array)
+        result = self.get_model().transcribe(
+            [waveform],
+            batch_size=1,
+            return_hypotheses=True,
+            verbose=False,
+        )[0]
+        return result.text.strip()
+
+
+class KotobaProvider(LocalModelProvider):
+    """Japanese-distilled Whisper model from Kotoba Technologies."""
+
+    model_name = 'Kotoba Whisper'
+    config_section = 'Kotoba'
+
+    def load_model(self):
+        import torch
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+        device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+        dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        self.processor = AutoProcessor.from_pretrained(KOTOBA_MODEL)
+        model = AutoModelForSpeechSeq2Seq.from_pretrained(
+            KOTOBA_MODEL,
+            torch_dtype=dtype,
+        ).to(device)
+        return model.eval()
+
+    def transcribe(self, audio_array, language_param):
+        if language_param not in (None, 'ja'):
+            raise ValueError('Kotoba Whisper supports Japanese only')
+        audio_array, sample_rate = self.prepare_audio(audio_array)
+        import torch
+
+        model = self.get_model()
+        device = next(model.parameters()).device
+        inputs = self.processor(
+            audio_array,
+            sampling_rate=sample_rate,
+            return_tensors='pt',
+        )
+        features = inputs.input_features.to(device=device, dtype=model.dtype)
+        with torch.inference_mode():
+            tokens = model.generate(features, language='japanese', task='transcribe')
+        return self.processor.batch_decode(tokens, skip_special_tokens=True)[0].strip()
 
 
 class GeminiProvider(TranscriptionProvider):
@@ -288,6 +373,8 @@ class NeuralVAD:
 PROVIDERS = {
     'whisper': WhisperProvider(),
     'qwen': QwenProvider(),
+    'reazon_nemo': ReazonNemoProvider(),
+    'kotoba': KotobaProvider(),
     'gemini': GeminiProvider(),
 }
 for provider_name, provider in PROVIDERS.items():
@@ -303,13 +390,27 @@ for provider_name, provider in PROVIDERS.items():
     provider.fallback_provider = fallback_name
 
 
-if CONFIGURED_PROVIDER not in PROVIDERS:
-    raise ValueError(f'Unsupported transcription provider: {CONFIGURED_PROVIDER}')
-PROVIDERS[CONFIGURED_PROVIDER].prepare()
+def provider_for_language(language_param):
+    """Return the configured provider for a language, with a legacy default."""
+    language_key = language_param or 'auto'
+    provider_name = config.get(
+        'LanguageProviders',
+        language_key,
+        fallback=CONFIGURED_PROVIDER,
+    ).strip().lower()
+    if provider_name not in PROVIDERS:
+        raise ValueError(
+            f'Unsupported transcription provider for {language_key}: {provider_name}'
+        )
+    return provider_name
+
+
+SELECTED_PROVIDER = provider_for_language(LANGUAGE)
+PROVIDERS[SELECTED_PROVIDER].prepare()
 
 if NEURAL_VAD_MODE:
     neural_vad = NeuralVAD()
-print(f'Ready! Language: {LANGUAGE}, Provider: {CONFIGURED_PROVIDER}, Mode: {MODE}')
+print(f'Ready! Language: {LANGUAGE}, Provider: {SELECTED_PROVIDER}, Mode: {MODE}')
 
 device = None
 ui = None
@@ -465,7 +566,7 @@ def handle_recording_signal(signum, frame):
 
 
 def transcribe_audio(audio_array, language_param):
-    provider_name = CONFIGURED_PROVIDER
+    provider_name = provider_for_language(language_param)
     provider = PROVIDERS[provider_name]
     started = time.monotonic()
     try:

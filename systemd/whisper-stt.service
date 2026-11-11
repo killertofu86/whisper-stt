@@ -1,5 +1,5 @@
 [Unit]
-Description=Speech-to-text service with configurable Whisper, Qwen, and Gemini providers
+Description=Speech-to-text service with configurable local and cloud ASR providers
 After=sound.target
 Wants=sound.target
 

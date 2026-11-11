@@ -1,16 +1,16 @@
-# Speech-to-Text for Linux (Whisper, Qwen ASR, and Gemini)
+# Speech-to-Text for Linux (Whisper, ReazonSpeech, Kotoba, Qwen ASR, and Gemini)
 
 A system-wide speech-to-text tool for Linux. It records from a configurable microphone, transcribes the audio, copies the result to the clipboard, and pastes it into the active application.
 
-Local Qwen3-ASR-1.7B is the default provider in the current tested setup. OpenAI Whisper and Google Gemini Transcribe are selected explicitly and independently of language.
+Providers can be selected separately for each language. The suggested setup is Whisper for German and ReazonSpeech NeMo for Japanese.
 
 ## Features
 
-- **Local-first transcription** with Qwen3-ASR-1.7B or OpenAI Whisper
+- **Local-first transcription** with Whisper, Qwen3-ASR, ReazonSpeech NeMo, or Kotoba Whisper
 - **Optional Gemini Transcribe provider** with configurable fallback providers
-- **Independent language and provider selection**
+- **Per-language provider selection**, including Japanese-only ReazonSpeech and Kotoba models
 - **Push-to-talk**, RMS-VAD, or CPU-only neural VAD with automatic stop on silence
-- GPU-accelerated local transcription with Qwen or Whisper (tested with AMD ROCm)
+- GPU-accelerated local transcription with Whisper, Qwen, ReazonSpeech, or Kotoba (tested with AMD ROCm)
 - Language selection: automatic detection, English, German, and Japanese
 - Clipboard workflow with automatic paste
 - Wayland and X11 support
@@ -63,6 +63,8 @@ max_speech_frames = 12000
 - PyTorch suitable for the available hardware
 - Optional: Waybar and rofi
 - Qwen ASR: the `qwen-asr` package and a compatible PyTorch installation
+- ReazonSpeech NeMo: `nemo_toolkit[asr]`; the model is about 2.48 GB
+- Kotoba Whisper: `transformers`; the model is downloaded on first use
 - Optional for Gemini: a Gemini API key and the `google-genai` package
 
 The current setup is tested on Arch Linux, Wayland/niri, an AMD Radeon 7900 XTX, and ROCm.
@@ -90,10 +92,17 @@ Install a PyTorch build appropriate for your CPU, CUDA, or ROCm environment firs
 ```bash
 pip install openai-whisper qwen-asr sounddevice scipy evdev
 
+# Optional Japanese providers
+pip install 'nemo_toolkit[asr]'
+
 # Optional CPU-only neural VAD
 pip install fireredvad huggingface_hub
 huggingface-cli download FireRedTeam/FireRedVAD --local-dir ~/ai/models/fireredvad
 ```
+
+ReazonSpeech requires the comparatively large NeMo ASR runtime. If pip needs to
+replace the Transformers version used by `qwen-asr`, keep the two providers in
+separate virtual environments or pin and test a compatible dependency set.
 
 For the optional Gemini provider:
 
@@ -141,14 +150,29 @@ Create `~/.config/whisper-stt/config.ini` and adapt the device paths and thresho
 [Model]
 size = large-v3-turbo
 language = auto
-provider = qwen
+provider = whisper
 model_path = /home/YOUR_USER/.cache/whisper
+
+[LanguageProviders]
+de = whisper
+en = whisper
+ja = reazon_nemo
 
 [Whisper]
 input_sample_rate = 16000
 
 [Qwen]
 model = Qwen/Qwen3-ASR-1.7B
+input_sample_rate = 16000
+fallback_provider = whisper
+
+[ReazonNemo]
+model = reazon-research/reazonspeech-nemo-v2
+input_sample_rate = 16000
+fallback_provider = whisper
+
+[Kotoba]
+model = kotoba-tech/kotoba-whisper-v2.1
 input_sample_rate = 16000
 fallback_provider = whisper
 
@@ -189,17 +213,24 @@ rocm_experimental = false
 status_file = /tmp/whisper-recording
 ```
 
-`language` accepts `auto`, `en`, `de`, or `ja`. `provider` accepts `qwen`, `whisper`, or `gemini`; the two settings are independent.
+`language` accepts `auto`, `en`, `de`, or `ja`. `provider` is the legacy fallback when no `[LanguageProviders]` entry exists. Per-language values accept `whisper`, `qwen`, `reazon_nemo`, `kotoba`, or `gemini`. ReazonSpeech NeMo and Kotoba support Japanese only.
 
-For example, Japanese with Gemini is configured directly:
+For example, use ReazonSpeech for Japanese and Whisper for German:
 
 ```ini
 [Model]
 language = ja
-provider = gemini
+
+[LanguageProviders]
+de = whisper
+ja = reazon_nemo
 ```
 
-Each provider receives the original recording. Its `input_sample_rate` setting controls provider-specific resampling. `fallback_provider` is configured independently in each provider section; leave it empty to disable fallback.
+Each provider receives the original recording. Its `input_sample_rate` setting controls provider-specific resampling. `fallback_provider` is configured independently in each provider section; leave it empty to disable fallback. Selecting a language or provider restarts the service and loads only the provider currently selected for that language.
+
+The included `whisper-model-selector.sh` Waybar/rofi helper updates the entry
+for the current language. With `language = ja`, it offers ReazonSpeech and
+Kotoba in addition to Whisper, Qwen, and Gemini.
 
 ### 6. Optional Gemini credentials
 
@@ -220,6 +251,9 @@ Copy the included service and edit `ExecStart` and `WorkingDirectory` to match y
 ```bash
 mkdir -p ~/.config/systemd/user
 cp systemd/whisper-stt.service ~/.config/systemd/user/
+mkdir -p ~/scripts/whisper
+cp scripts/whisper-model-*.sh ~/scripts/whisper/
+chmod +x ~/scripts/whisper/whisper-model-*.sh
 ```
 
 When using Gemini, add this line to the service's `[Service]` section:
@@ -271,8 +305,8 @@ journalctl --user -u whisper-stt -f
 Successful transcriptions include the selected provider, language, audio duration, and latency:
 
 ```text
-Transcription complete: provider=qwen, language=de, audio=4.71s, latency=0.36s
-Transcription complete: provider=whisper, language=ja, audio=4.50s, latency=0.98s
+Transcription complete: provider=whisper, language=de, audio=4.71s, latency=0.36s
+Transcription complete: provider=reazon_nemo, language=ja, audio=4.50s, latency=0.98s
 ```
 
 Gemini currently also logs temporary timing details for WAV creation, upload, API processing, and asynchronous remote-file cleanup. Cloud latency depends on network and API response times.
@@ -308,6 +342,8 @@ This project was developed using [SolveIt](https://github.com/openai/whisper)
 Built with:
 
 - [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)
+- [ReazonSpeech](https://github.com/reazon-research/ReazonSpeech)
+- [Kotoba Whisper](https://github.com/kotoba-tech/kotoba-whisper)
 - [OpenAI Whisper](https://github.com/openai/whisper)
 - [Google Gen AI SDK](https://github.com/googleapis/python-genai)
 - AMD ROCm
