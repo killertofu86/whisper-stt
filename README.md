@@ -63,11 +63,11 @@ max_speech_frames = 12000
 - PyTorch suitable for the available hardware
 - Optional: Waybar and rofi
 - Qwen ASR: the `qwen-asr` package and a compatible PyTorch installation
-- ReazonSpeech NeMo: `nemo_toolkit[asr]`; the model is about 2.48 GB
+- ReazonSpeech NeMo: a compatible NeMo ASR installation; the model is about 2.48 GB
 - Kotoba Whisper: `transformers`; the model is downloaded on first use
 - Optional for Gemini: a Gemini API key and the `google-genai` package
 
-The current setup is tested on Arch Linux, Wayland/niri, an AMD Radeon 7900 XTX, and ROCm.
+The current setup is tested on Arch Linux, Wayland/niri, Python 3.14, an AMD Radeon RX 7900 XTX, and PyTorch 2.15.0 with ROCm 10.0.
 
 ## Installation
 
@@ -81,33 +81,28 @@ cd whisper-stt
 ### 2. Create a virtual environment
 
 ```bash
-python3.11 -m venv ~/.local/share/venvs/whisper-stt
+python3.14 -m venv ~/.local/share/venvs/whisper-stt
 source ~/.local/share/venvs/whisper-stt/bin/activate
 ```
 
 ### 3. Install Python dependencies
 
-Install a PyTorch build appropriate for your CPU, CUDA, or ROCm environment first. Then install the base dependencies:
+The tested Linux x86-64 / Python 3.14 / AMD ROCm 10 environment is recorded in `requirements-rocm-py314.txt`. It includes OpenAI Whisper, Qwen ASR, NeMo/ReazonSpeech, Kotoba's Transformers dependencies, FireRedVAD and the Gemini SDK. Install it using PyPI and the official PyTorch ROCm index:
 
 ```bash
-pip install openai-whisper qwen-asr sounddevice scipy evdev
-
-# Optional Japanese providers
-pip install 'nemo_toolkit[asr]'
-
-# Optional CPU-only neural VAD
-pip install fireredvad huggingface_hub
-huggingface-cli download FireRedTeam/FireRedVAD --local-dir ~/ai/models/fireredvad
+python -m pip install --extra-index-url https://download.pytorch.org/whl/rocm10.0 \
+  -r requirements-rocm-py314.txt
+python -m pip check
 ```
 
-ReazonSpeech requires the comparatively large NeMo ASR runtime. If pip needs to
-replace the Transformers version used by `qwen-asr`, keep the two providers in
-separate virtual environments or pin and test a compatible dependency set.
+This snapshot pins versions but does not include hashes. It is specific to this platform and ROCm build; CPU, CUDA, other architectures or Python versions need an appropriate PyTorch build and a separately resolved dependency set. ROCm wheels install the matching ROCm SDK packages. Confirm that the host GPU and driver support the selected build.
 
-For the optional Gemini provider:
+The tested set uses NeMo 2.6.1 and `lightning==2.4.0`. Newer Lightning caused a NeMo import error in this configuration. Do not replace the separate NeMo dependencies with `nemo-toolkit[asr]==2.6.1` in this set: that extra requires a Transformers version incompatible with Qwen ASR. `pip check` alone does not test optional imports or model inference.
+
+For CPU-only neural VAD, download its model separately:
 
 ```bash
-pip install google-genai
+huggingface-cli download FireRedTeam/FireRedVAD --local-dir ~/ai/models/fireredvad
 ```
 
 ### 4. Install system dependencies
@@ -261,6 +256,8 @@ When using Gemini, add this line to the service's `[Service]` section:
 ```ini
 EnvironmentFile=%h/.config/whisper-stt/environment
 ```
+
+For example, the tested installation uses `~/coding/python/venv/whisper-stt-py314/bin/python` and `~/coding/git/whisper-stt` as its working directory. Keep an existing environment until the new one is verified. If migration fails, restore the previous `ExecStart`, run `systemctl --user daemon-reload`, and restart the service.
 
 Then enable the service:
 
