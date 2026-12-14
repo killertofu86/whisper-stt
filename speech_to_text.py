@@ -36,19 +36,34 @@ MIN_DURATION = config.getfloat('Audio', 'min_duration', fallback=0.3)
 MIN_AMPLITUDE = config.getfloat('Audio', 'min_amplitude', fallback=0.01)
 GRAB_DEVICE = config.getboolean('Input', 'grab_device', fallback=True)
 MODE = config.get('Input', 'mode', fallback='push_to_talk')
-VAD_SILENCE_DURATION = config.getfloat('Input', 'vad_silence_duration', fallback=1.5)
+LANGUAGE_VAD_SILENCE_DURATION = config.getfloat(
+    'Input',
+    f'vad_silence_duration_{LANGUAGE or "auto"}',
+    fallback=None,
+)
+VAD_SILENCE_DURATION = (
+    LANGUAGE_VAD_SILENCE_DURATION
+    if LANGUAGE_VAD_SILENCE_DURATION is not None
+    else config.getfloat('Input', 'vad_silence_duration', fallback=1.5)
+)
 VAD_INITIAL_SILENCE_DURATION = config.getfloat('Input', 'vad_initial_silence_duration', fallback=5.0)
 MAX_RECORDING_DURATION = config.getfloat('Input', 'max_recording_duration', fallback=60.0)
 NEURAL_VAD_MODEL_PATH = os.path.expanduser(config.get('NeuralVAD', 'model_path', fallback='~/ai/models/fireredvad/Stream-VAD'))
 NEURAL_VAD_SAMPLE_RATE = config.getint('NeuralVAD', 'input_sample_rate', fallback=16000)
-NEURAL_VAD_THRESHOLD = config.getfloat('NeuralVAD', 'speech_threshold', fallback=0.5)
+NEURAL_VAD_THRESHOLD = config.getfloat(
+    'NeuralVAD',
+    f'speech_threshold_{LANGUAGE or "auto"}',
+    fallback=config.getfloat('NeuralVAD', 'speech_threshold', fallback=0.5),
+)
 NEURAL_VAD_SMOOTH_WINDOW_SIZE = config.getint('NeuralVAD', 'smooth_window_size', fallback=5)
 NEURAL_VAD_MIN_SPEECH_FRAMES = config.getint('NeuralVAD', 'min_speech_frames', fallback=8)
-NEURAL_VAD_MIN_SILENCE_FRAMES = config.getint(
-    'NeuralVAD',
-    'min_silence_frames',
-    fallback=math.ceil(VAD_SILENCE_DURATION * 100),
-)
+NEURAL_VAD_MIN_SILENCE_FRAMES = math.ceil(VAD_SILENCE_DURATION * 100)
+if LANGUAGE_VAD_SILENCE_DURATION is None:
+    NEURAL_VAD_MIN_SILENCE_FRAMES = config.getint(
+        'NeuralVAD',
+        'min_silence_frames',
+        fallback=NEURAL_VAD_MIN_SILENCE_FRAMES,
+    )
 NEURAL_VAD_MAX_SPEECH_FRAMES = config.getint(
     'NeuralVAD',
     'max_speech_frames',
@@ -344,7 +359,11 @@ class NeuralVAD:
         started = time.monotonic()
         self.model = FireRedStreamVad.from_pretrained(NEURAL_VAD_MODEL_PATH, config)
         self.pending = np.empty(0, dtype=np.int16)
-        print(f'FireRedVAD ready: {time.monotonic() - started:.2f}s')
+        print(
+            f'FireRedVAD ready: {time.monotonic() - started:.2f}s '
+            f'(silence timeout={config.min_silence_frame / 100:g}s, '
+            f'speech threshold={config.speech_threshold:g})'
+        )
 
     def reset(self):
         self.model.reset()

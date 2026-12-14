@@ -49,6 +49,8 @@ min_silence_frames = 150
 max_speech_frames = 12000
 ```
 
+Add `vad_silence_duration_ja = 3.0` under `[Input]` to allow a three-second pause in Japanese. This setting applies in both automatic-stop modes and takes precedence over `[NeuralVAD] min_silence_frames` for that language. Add `speech_threshold_ja` under `[NeuralVAD]` to adjust the detector's sensitivity independently. Both settings follow `[Model] language` and also accept the suffixes `_de`, `_en`, and `_auto`. Languages without overrides use the shared settings above.
+
 ## Display-server support
 
 - Wayland: `wl-copy` and `dotool`
